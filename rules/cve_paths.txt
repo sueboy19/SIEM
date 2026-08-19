@@ -1,0 +1,33 @@
+# CVE / 已知攻擊路徑精選清單（siem.sh 隨附維護，不自動更新）
+# 來源參考：CrowdSec hub http-cve 系列場景（MIT 授權）與常見掃描器特徵
+# 比對語意：小寫子字串 contains
+/vendor/phpunit/phpunit/src/util/php/eval-stdin.php
+/eval-stdin.php
+/index.php?s=index/\think\app/invokefunction
+/?s=index/\think\app/invokefunction
+/think/app/invokefunction
+/tmui/login.jsp
+/tmui/util/
+/actuator/gateway/routes
+/actuator/gateway/
+/jolokia/exec
+/jenkins/script/text
+/manager/html
+/web-inf/web.xml
+/web-inf/classes/
+/.svn/entries
+/.ds_store
+/wlwmanifest.xml
+/wp-content/debug.log
+/wp-content/plugins/wp-file-manager/
+/phpinfo.php
+/info.php
+/test.php
+/admin/config.php
+/shell?cd+/tmp
+/cgi-bin/.%2e/
+/v2/_catalog
+/api/v1/pods
+/druid/index.html
+/storage/logs/laravel.log
+/autodiscover/autodiscover.json
