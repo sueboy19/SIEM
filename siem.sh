@@ -304,31 +304,11 @@ BEGIN {
     u = tolower(url)
     is_static = (u ~ /\.(css|js|jpe?g|png|gif|ico|svg|woff2?|ttf|eot|map|mp4|webp)(\?|$)/) ? 1 : 0
     mal = 0
-    if (u ~ /(union.*select|select.*from|and.*1=1|%27|%22|information_schema|order.*by)/) { has_flag[ip, "SQLi"] = 1; mal = 1 }
-    if (u ~ /(\.\.\/|\/etc\/passwd|\/windows\/win\.ini|\.env|\.git\/config|\.bak|\.sql|\.zip|\.tar\.gz|\.tgz|\.htaccess|\.htpasswd|web\.config|composer\.json)/) { has_flag[ip, "Traversal"] = 1; mal = 1 }
-    if (u ~ /(\/actuator\/|\/wp-admin|\/wp-login|\/phpmyadmin|\/setup\.php|\/config|\/stssys\.htm|\/cgi-bin\/|\/HNAP1|boaform|eval-stdin\.php|\/solr|\/xmlrpc\.php)/) { has_flag[ip, "Recon"] = 1; mal = 1 }
-    if (u ~ /(%3cscript|<script|onerror=|javascript:|%3csvg|alert\()/) { has_flag[ip, "XSS"] = 1; mal = 1 }
-    if (u ~ /(;wget|;curl|;cat|%3bwget|%3bcurl|%3bcat|\|whoami|\$\(|%24%28|%60|%0a)/) { has_flag[ip, "CmdInj"] = 1; mal = 1 }
-    if (u ~ /(\$\{jndi:|\$\{env:|\$\{sys:)/) { has_flag[ip, "Log4Shell"] = 1; mal = 1 }
-    if (u ~ /\.(jsp|asp|aspx)($|\?)|shell\.php|eval-stdin\.php|c99shell|wso\.php|\/uploads\/.*\.php/) { has_flag[ip, "Webshell"] = 1; mal = 1 }
-    if (u ~ /169\.254\.169\.254|metadata\./) { has_flag[ip, "SSRF"] = 1; mal = 1 }
-
-    # ---- CrowdSec hub 規則檔比對（語意同原場景：contains / endsWith） ----
-    if (n_sqli_f > 0) {
-        uu = toupper(url)
-        for (ri = 1; ri <= n_sqli_f; ri++) if (index(uu, SQLI_P[ri])) { has_flag[ip, "SQLi"] = 1; mal = 1; break }
-    }
-    if (n_trav_f > 0) {
-        for (ri = 1; ri <= n_trav_f; ri++) if (index(u, TRAV_P[ri])) { has_flag[ip, "Traversal"] = 1; mal = 1; break }
-    }
-    if (n_sens_f > 0) {
-        for (ri = 1; ri <= n_sens_f; ri++) {
-            sp = SENS_P[ri]
-            if (length(u) >= length(sp) && substr(u, length(u) - length(sp) + 1) == sp) { has_flag[ip, "Traversal"] = 1; mal = 1; break }
-        }
-    }
-    if (n_cve_f > 0) {
-        for (ri = 1; ri <= n_cve_f; ri++) if (index(u, CVE_P[ri])) { has_flag[ip, "CVE"] = 1; mal = 1; break }
+    # 先比對原始 URL；URL 含 %XX 時再比對一次解碼後的版本（兩者取聯集，只會多命中不會少命中）
+    match_url(u)
+    if (index(u, "%")) {
+        ud = url_decode(u)
+        if (ud != u) match_url(ud)
     }
 
     # ---- 計數規則：Probe404 / Crawl（分鐘分桶近似 CrowdSec 漏桶） ----
@@ -660,6 +640,56 @@ function load_ua(path, arr,   n, l, p) {
     }
     close(path)
     return n
+}
+# URL 百分比解碼（單層：%2e → .；非 %XX 的 % 保留原樣）
+function url_decode(s,   out, i, c, h) {
+    out = ""
+    i = 1
+    while (i <= length(s)) {
+        c = substr(s, i, 1)
+        if (c == "%" && match(substr(s, i + 1, 2), /^[0-9A-Fa-f]{2}$/)) {
+            h = substr(s, i + 1, 2); h = index("0123456789abcdef", tolower(substr(h, 1, 1))) - 1
+            out = out sprintf("%c", h * 16 + index("0123456789abcdef", tolower(substr(s, i + 2, 1))) - 1)
+            i += 3
+        } else {
+            out = out c
+            i++
+        }
+    }
+    return out
+}
+# URL 威脅特徵比對：t 為小寫的 URL 字串（原始或解碼後）；命中寫入 has_flag[ip] 並將 mal 設 1
+function match_url(t,   ri, uu, sp, sp_path, qi) {
+    if (t ~ /(union.*select|select.*from|and.*1=1|%27|%22|information_schema|order.*by)/) { has_flag[ip, "SQLi"] = 1; mal = 1 }
+    if (t ~ /(\.\.\/|\/etc\/passwd|\/windows\/win\.ini|\.env|\.git\/config|\.bak|\.sql|\.zip|\.tar\.gz|\.tgz|\.htaccess|\.htpasswd|web\.config|composer\.json)/) { has_flag[ip, "Traversal"] = 1; mal = 1 }
+    if (t ~ /(\/actuator\/|\/wp-admin|\/wp-login|\/phpmyadmin|\/setup\.php|\/config|\/stssys\.htm|\/cgi-bin\/|\/HNAP1|boaform|eval-stdin\.php|\/solr|\/xmlrpc\.php)/) { has_flag[ip, "Recon"] = 1; mal = 1 }
+    if (t ~ /(%3cscript|<script|onerror=|javascript:|%3csvg|alert\()/) { has_flag[ip, "XSS"] = 1; mal = 1 }
+    if (t ~ /(;wget|;curl|;cat|%3bwget|%3bcurl|%3bcat|\|whoami|\$\(|%24%28|%60|%0a)/) { has_flag[ip, "CmdInj"] = 1; mal = 1 }
+    if (t ~ /(\$\{jndi:|\$\{env:|\$\{sys:)/) { has_flag[ip, "Log4Shell"] = 1; mal = 1 }
+    if (t ~ /\.(jsp|asp|aspx)($|\?)|shell\.php|eval-stdin\.php|c99shell|wso\.php|\/uploads\/.*\.php/) { has_flag[ip, "Webshell"] = 1; mal = 1 }
+    if (t ~ /169\.254\.169\.254|metadata\./) { has_flag[ip, "SSRF"] = 1; mal = 1 }
+
+    # ---- CrowdSec hub 規則檔比對（語意同原場景：contains / endsWith） ----
+    if (n_sqli_f > 0) {
+        uu = toupper(t)
+        for (ri = 1; ri <= n_sqli_f; ri++) if (index(uu, SQLI_P[ri])) { has_flag[ip, "SQLi"] = 1; mal = 1; break }
+    }
+    if (n_trav_f > 0) {
+        for (ri = 1; ri <= n_trav_f; ri++) if (index(t, TRAV_P[ri])) { has_flag[ip, "Traversal"] = 1; mal = 1; break }
+    }
+    if (n_sens_f > 0) {
+        # 敏感檔是「路徑結尾」比對：先去掉 query string 與結尾斜線（同 CrowdSec http_path 語意）
+        sp_path = t
+        qi = index(sp_path, "?"); if (qi > 0) sp_path = substr(sp_path, 1, qi - 1)
+        while (length(sp_path) > 1 && substr(sp_path, length(sp_path)) == "/") sp_path = substr(sp_path, 1, length(sp_path) - 1)
+        for (ri = 1; ri <= n_sens_f; ri++) {
+            sp = SENS_P[ri]
+            if (length(sp_path) >= length(sp) && substr(sp_path, length(sp_path) - length(sp) + 1) == sp) { has_flag[ip, "Traversal"] = 1; mal = 1; break }
+        }
+    }
+    if (n_cve_f > 0) {
+        for (ri = 1; ri <= n_cve_f; ri++) if (index(t, CVE_P[ri])) { has_flag[ip, "CVE"] = 1; mal = 1; break }
+    }
 }
 function hb(v) {
     if (v >= 1073741824) return sprintf("%.2fGB", v / 1073741824)

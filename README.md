@@ -5,7 +5,7 @@
 ## 功能
 
 - **風險評分**：對每個來源 IP（以 `cfip` 為準）計算 0–100 分威脅分數，19 條規則對應 MITRE ATT&CK 手法
-- **規則包**：內建 16 條規則 + `rules/` 外部規則包 761 條模式（移植自 CrowdSec hub-data，MIT 授權）
+- **規則包**：內建 16 條規則 + `rules/` 外部規則包 777 條模式（移植自 CrowdSec hub-data，MIT 授權）
 - **時間軸分析**：first/last seen、尖峰每分鐘請求（rpm）、BURST 標記
 - **鑑識面板**：高風險 IP 的 UA、惡意 URL 證據樣本、狀態碼分布、XFF 輪替次數、邊緣封鎖計數
 - **被攻擊端點統計**：只計惡意特徵命中或 403/444 封鎖的請求
@@ -64,7 +64,7 @@ scp siem.sh rules/ user@server:/root/
 ```
 
 規則更新建議在本地跑 `./siem.sh --update-rules` 再 `rsync rules/` 上去（正式機不需對外連線）。
-驗證規則包已載入：Panel 1 應顯示「規則包：CrowdSec hub 移植 761 條…」。
+驗證規則包已載入：Panel 1 應顯示「規則包：CrowdSec hub 移植 777 條…」。
 
 ### cron 範例（每日 08:00 分析昨日日誌，高風險通知）
 
