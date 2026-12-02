@@ -1,98 +1,81 @@
-# NGINX Compact SIEM Engine（siem.sh）
+# NGINX Compact SIEM Engine
 
-單檔 bash + gawk 的 nginx access log 威脅分析引擎。免 daemon、免資料庫、免安裝依賴（只需 GNU awk），可直接在伺服器上對日誌做 SIEM 等級的評分、統計與鑑識。
+這套 Bash 工具批次分析 NGINX access log。它依來源 IP 彙整風險分數、HTTP 狀態、每分鐘流量與偵測證據，提供文字報表、JSON 和可選的高風險通知。需要 Bash 與 GNU awk（gawk）。讀取 `.gz` 需要 gzip，更新規則需要 curl。
 
-## 功能
-
-- **風險評分**：對每個來源 IP（以 `cfip` 為準）計算 0–100 分威脅分數，19 條規則對應 MITRE ATT&CK 手法
-- **規則包**：內建 16 條規則 + `rules/` 外部規則包 777 條模式（移植自 CrowdSec hub-data，MIT 授權）
-- **時間軸分析**：first/last seen、尖峰每分鐘請求（rpm）、BURST 標記
-- **鑑識面板**：高風險 IP 的 UA、惡意 URL 證據樣本、狀態碼分布、XFF 輪替次數、邊緣封鎖計數
-- **被攻擊端點統計**：只計惡意特徵命中或 403/444 封鎖的請求
-- **機器讀取**：`--json` 結構化輸出（不依賴 jq）
-- **自動化整合**：exit code（2=高風險/1=中/0=正常）、`--on-alert` 高風險時執行外部指令（webhook 等）
-
-## 偵測規則（節錄）
-
-| 類別 | 手法 | 分數 |
-|---|---|---|
-| SQLi / XSS / 指令注入 / Log4Shell | T1190, T1059.007, T1059.004 | 35/30/35/45 |
-| 目錄走訪與敏感檔案（endsWith） | T1083 | 40 |
-| Webshell/RCE、CVE 路徑、SSRF | T1505.003, T1190, T1552.005 | 35/20/30 |
-| 主動掃描（Recon）、高頻 404 探測（Probe404） | T1595 | 20 |
-| 自動化工具（BadUA 587 條）、空 UA | T1588 | 15/10 |
-| XFF 標頭偽造 / XFF 輪替規避 | T1036 | 25/25 |
-| 跨網域掃描、錯誤碼噴發、POST 灌爆 | T1595.002, T1110 | 25/20/20 |
-| 高速爬取（Crawl） | T1595 | 15 |
-| 疑似得手（惡意特徵 URL 回應 2xx） | — | +30 |
-
-評分上限 100；≥70 高風險、40–69 中風險、15–39 低風險。所有門檻與權重在 `siem.sh` 開頭「設定區」可調。
-
-## 快速開始
+## 執行與驗證
 
 ```bash
-./siem.sh /var/log/nginx/ooxx.access.log          # 戰情儀表板（預設僅列 100 分威脅）
-./siem.sh --all /var/log/nginx/ooxx.access.log*   # 風險 Top 10（含 .gz 旋轉檔）
-./siem.sh --check /var/log/nginx/ooxx.access.log  # 部署前先驗證 log_format 相容
-./siem.sh --json ...                              # JSON 輸出
+bash siem.sh --check /var/log/nginx/ooxx.access.log
+bash siem.sh --all /var/log/nginx/ooxx.access.log*
+bash siem.sh --json /var/log/nginx/ooxx.access.log.1.gz
+bash test/smoke.sh
 ```
 
-### 選項
+`--check` 顯示前五筆解析結果、成功與失敗筆數，以及各規則檔實際載入的數量。測試資料 `test/sample.log` 含一筆刻意放入的錯誤日誌，可用 `test/sample2.log.gz` 驗證格式檢查成功的路徑。一般分析會統計並提示無法解析的筆數。若讀取中斷，以結束碼判定該次報表是否可用。
 
-```
--a, --all            顯示風險 Top 10（預設僅列 100 分核心威脅）
-    --json           JSON 格式輸出
-    --whitelist ...  白名單（IP 逗號串或檔案，每行一 IP，# 註解）
-    --on-alert CMD   高風險時執行 CMD，環境變數：
-                     SIEM_ALERT_LEVEL / SIEM_TOP_IP / SIEM_TOP_SCORE / SIEM_HIGH_COUNT
-    --check          顯示前 5 筆欄位解析結果（驗證 log_format）
-    --update-rules   從 CrowdSec hub-data 更新 rules/（SQLi/BadUA/走訪/敏感檔）
--h, --help           說明
-```
+| 結束碼 | 意義 |
+|---|---|
+| 0 | 檢查通過，或分析無中、高風險 |
+| 1 | 有中風險來源 |
+| 2 | 有高風險來源 |
+| 64 | 參數、規則更新、日誌讀取或格式檢查失敗，或沒有可分析的日誌 |
+| 65 | 偵測到高風險，但通知指令執行失敗 |
 
-### Exit code
+`--all` 在文字報表顯示風險前十名，預設風險清單僅列 100 分。JSON 列出所有達到 15 分的來源。`--whitelist` 接受逗號分隔的 IP 或每行一個 IP 的檔案。白名單來源仍計入流量，但排除於風險清單及高風險通知。
 
-`0` 正常　`1` 中風險　`2` 高風險　`64` 用法／環境錯誤
+### NGINX 日誌與來源 IP
 
-## 部署
+使用以下欄位順序，並採用 NGINX 預設的欄位跳脫方式。先以實際匯出的日誌執行 `--check`。
 
-```bash
-# 首次：腳本與 rules/ 放同一目錄
-scp siem.sh rules/ user@server:/root/
-# 伺服器上先驗證格式
-./siem.sh --check /var/log/nginx/ooxx.access.log
-```
-
-規則更新建議在本地跑 `./siem.sh --update-rules` 再 `rsync rules/` 上去（正式機不需對外連線）。
-驗證規則包已載入：Panel 1 應顯示「規則包：CrowdSec hub 移植 777 條…」。
-
-### cron 範例（每日 08:00 分析昨日日誌，高風險通知）
-
-```cron
-0 8 * * * /root/siem.sh --whitelist /root/wl.conf \
-  --on-alert 'curl -s -X POST -d "text=[SIEM] 高風險 $SIEM_HIGH_COUNT 個，最高 $SIEM_TOP_IP ($SIEM_TOP_SCORE 分)" https://你的webhook' \
-  /var/log/nginx/ooxx.access.log.1 > /root/siem.log 2>&1
-```
-
-## 對應 log_format
-
-```
+```text
 $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
 host="..." referer="..." ua="..." xff="..." cfip="..." req_time=...
 upstream_addr="..." upstream_status="..." upstream_time="..."
 ```
 
-欄位缺漏時自動降級（host/ua/xff/cfip 缺 → 用預設值；無時間欄位 → 時間軸功能降級）。
+預設依 `$remote_addr` 計分。若 NGINX 位於反向代理或 CDN 後方，部署時可由 NGINX Real IP 模組設定受信任的代理來源，讓 `$remote_addr` 記錄經驗證的客戶端 IP。既有部署若已驗證 `cfip` 只由授權代理填入，可使用 `--trust-cfip` 沿用該欄位。欄位缺失或格式無效時回退至 `$remote_addr`。XFF 的不同值數量保留於鑑識統計。 [NGINX Real IP 模組](https://nginx.org/en/docs/http/ngx_http_realip_module.html)
 
-## 測試
+完整 URL 仍供偵測使用，格式預覽、鑑識證據與端點排行僅輸出經處理的路徑。原始 NGINX 日誌與報表應由部署端限制存取。每分鐘請求量和起訖時間會依日誌時區換算，可依任意順序提供輪替檔。
+
+### 高風險通知
+
+`--on-alert CMD` 在分數達到 70 時執行已配置的指令。可讀取 `SIEM_ALERT_LEVEL`、`SIEM_TOP_IP`、`SIEM_TOP_SCORE` 與 `SIEM_HIGH_COUNT`。接收端測試可先以 `printf` 驗證參數，再替換成正式通知指令。
 
 ```bash
-cd test && ./gen_fixture.sh   # 產生 sample.log / sample2.log.gz 合成測試資料
-./siem.sh --all sample.log
+bash siem.sh --on-alert 'printf "level=%s top=%s score=%s count=%s\n" "$SIEM_ALERT_LEVEL" "$SIEM_TOP_IP" "$SIEM_TOP_SCORE" "$SIEM_HIGH_COUNT"' /var/log/nginx/ooxx.access.log
 ```
 
-## 授權與來源
+若使用 curl 傳送 webhook，可使用 `--fail --show-error --max-time` 讓排程辨識傳送失敗。事件工作流程應能辨識高風險、通知失敗與日誌讀取失敗各自的結束碼。
 
-- `siem.sh` 本體：依你的專案授權
-- `rules/` 四個模式檔：來自 [CrowdSec hub-data](https://hub-data.crowdsec.net/)（MIT 授權，`--update-rules` 可更新）
-- `rules/cve_paths.txt`：隨附精選（參考 CrowdSec http-cve 系列場景與常見掃描特徵）
+## 偵測規則與更新
+
+| 項目 | 分數 |
+|---|---|
+| SQL 注入、XSS、指令注入、Log4Shell | 35、30、35、45 |
+| 目錄走訪或敏感檔案 | 40 |
+| Webshell 特徵、已知 CVE 路徑、雲端中繼資料請求 | 35、20、30 |
+| 主動掃描、高頻錯誤路徑探測 | 各 20 |
+| 自動化工具特徵、空白 User-Agent | 15、10 |
+| 跨網域、高比例 4xx、同端點大量 POST | 25、20、20 |
+| 高速爬取 | 15 |
+| 特徵請求回應 2xx、自動化工具特徵且曾收到 403 | 加 30、加 25 |
+
+評分最高 100。70 分起列高風險，40–69 分屬中風險，15–39 分屬低風險。MITRE ATT&CK 標籤是調查線索。特徵請求回應 2xx 時，可用應用程式或上游日誌查證實際結果。
+
+```bash
+bash siem.sh --update-rules
+bash siem.sh --check /var/log/nginx/ooxx.access.log
+```
+
+更新程式會先下載並驗證四個官方清單，再逐檔置換。下載或格式驗證失敗時會回傳 64 並保留現有規則。部署與分析排程應錯開，讓單次分析讀取同一版規則。用同一份日誌比對更新前後的 `--json` 輸出，並核對 `summary.rule_pack` 的載入數量。
+
+2026 年 12 月 2 日從 CrowdSec 官方來源下載，並比對儲存庫中四個檔案，內容一致。此次載入 SQLi 18 條、BadUA 587 條、走訪 33 條、敏感檔 109 條，共 747 條；另有 30 條專案維護的 CVE 路徑。CVE 路徑表為精選清單，由專案依實際部署的產品及版本維護。 [CrowdSec 規則來源與授權](https://github.com/crowdsecurity/sec-lists)
+
+## 適用規範與部署查核
+
+查核日期為 2026 年 12 月 2 日。以下技術指引可用於部署驗收，臺灣法規義務則依組織類型、資安責任等級、資通系統防護需求等級及主管機關要求確認。
+
+- **臺灣資通安全管理法及子法。** 納管範圍包括公務機關與特定非公務機關。應確認責任等級應辦事項、附表十的系統防護基準，以及適用的通報時限、窗口與證據保全流程。NGINX 日誌分析可作為網站監控及調查證據。法定通報、保存期限與其他日誌來源由組織的治理及部署流程落實。 [資通安全管理法](https://law.moda.gov.tw/LawContent.aspx?id=FL088622) · [資通安全責任等級分級辦法](https://law.moda.gov.tw/LawContent.aspx?id=FL089966) · [資通安全事件通報應變及演練辦法](https://law.moda.gov.tw/LawContent.aspx?id=FL089967)
+- **OWASP Top 10:2025 A09。** 上線驗收應確認日誌可解析、告警可送出、送出失敗可查，並防止報表洩漏查詢參數。應用程式端仍需記錄登入、存取控制與其他安全事件，以供集中監控。 [OWASP A09](https://top10.owasp.org/2025/A09_2025-Security_Logging_and_Alerting_Failures/) · [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+- **NIST SP 800-61 Rev. 3 與 ASD ACSC SIEM 指引。** 將高風險通知接入事件應變流程，確認負責人、原始日誌集中保存與時鐘同步，並定期測試資料來源中斷、偵測及通知。此工具的資料來源為 NGINX access log，跨來源關聯、保留與存取控制交由部署環境提供。 [NIST 事件應變指引](https://csrc.nist.gov/pubs/sp/800/61/r3/final) · [ASD ACSC SIEM 實務指引](https://www.cyber.gov.au/publication/implementing-siem-and-soar-platforms-practitioner-guidance)
+- **MITRE ATT&CK v20.1。** 報表沿用有對應依據的技術編號。一般 4xx、POST 數量與 User-Agent 特徵保留為分析訊號。 [MITRE ATT&CK 版本紀錄](https://attack.mitre.org/resources/versions/) · [T1110 Brute Force](https://attack.mitre.org/techniques/T1110/)

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  siem.sh — NGINX Compact SIEM Engine v5.1（強化鑑識版 + CrowdSec 規則包）
+#  siem.sh — NGINX Compact SIEM Engine v5.2
 #
 #  用途：解析 nginx access log（支援 .gz 旋轉檔），對來源 IP 進行威脅評分、
 #        MITRE ATT&CK 手法統計、時間軸分析與鑑識證據輸出。
-#  依賴：GNU awk (gawk)、zcat/gzip；curl 僅 --update-rules 時需要
-#  Exit code：0=正常  1=中風險  2=高風險  64=用法/環境錯誤
+#  依賴：GNU awk (gawk)、gzip；curl 僅 --update-rules 時需要
+#  Exit code：0=正常  1=中風險  2=高風險  64=輸入/環境錯誤  65=警示送出失敗
 #
 #  規則包：rules/ 下的外部模式檔移植自 CrowdSec hub-data（MIT 授權），
 #          含檔時自動載入加強偵測；缺檔時退回內建規則，不影響執行。
 #
-#  對應 log_format（欄位順序韌性：host/ua/xff/cfip 缺漏時自動降級）：
+#  對應 log_format（host/ua/xff/cfip 缺漏時自動降級）：
 #    $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
 #    host="..." referer="..." ua="..." xff="..." cfip="..." req_time=...
 #    upstream_addr="..." upstream_status="..." upstream_time="..."
 # =============================================================================
 set -o pipefail
 
-VERSION="5.1"
+VERSION="5.2"
 DEFAULT_LOG="/var/log/nginx/ooxx.access.log"
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
@@ -32,57 +32,57 @@ siem.sh — NGINX Compact SIEM Engine（NGINX 精簡 SIEM 引擎）
 選項：
   -a, --all               顯示風險實體 Top 10（預設僅列出 100 分核心威脅）
       --json              以 JSON 格式輸出（供機器讀取，不依賴 jq）
+      --trust-cfip        使用已由代理驗證的 cfip 作為來源，預設使用 remote_addr
       --whitelist <來源>  白名單：IP 逗號串（1.2.3.4,5.6.7.8）或檔案路徑
                           （每行一個 IP，支援 # 註解）；白名單 IP 仍計量
                           但不列入風險清單與警示
-      --on-alert <指令>   偵測到高風險（>=70 分）時執行指令，可用環境變數：
+      --on-alert <指令>   偵測到高風險（>=70 分）時執行指令，失敗回傳 65。
+                          可用環境變數：
                           SIEM_ALERT_LEVEL / SIEM_TOP_IP / SIEM_TOP_SCORE /
                           SIEM_HIGH_COUNT（例：curl -X POST 你的webhook ...）
-      --check             格式自我驗證：顯示前 5 筆的欄位解析結果，
-                          部署到新主機時先跑這個確認 log_format 相容
+      --check             顯示前 5 筆解析結果與規則載入數量；空檔或解析失敗回傳 64
       --update-rules      從 CrowdSec hub-data 更新 rules/ 下的外部規則檔
                           （SQLi / BadUA / 走訪 / 敏感檔四類；
                            cve_paths.txt 為隨附精選檔，不自動更新）
   -h, --help              顯示本說明
 
-日誌檔：可傳多個，支援純文字與 .gz（zcat -f 自動處理）；
+日誌檔：可傳多個，支援純文字與 .gz；
         未指定時預設讀取 /var/log/nginx/ooxx.access.log
 
-Exit code：0=正常 1=中風險 2=高風險 64=用法/環境錯誤
+Exit code：0=無中高風險 1=中風險 2=高風險 64=輸入/環境錯誤 65=警示送出失敗
 EOF
-    exit 64
+    exit "${1:-64}"
 }
 
-# ---- 環境檢查：必須是 GNU awk（3-arg match / asort / length(array)） ----
-AWK_BIN="awk"
-if ! awk --version 2>&1 | head -n1 | grep -q "GNU Awk"; then
-    if command -v gawk >/dev/null 2>&1 && gawk --version 2>&1 | head -n1 | grep -q "GNU Awk"; then
-        AWK_BIN="gawk"
-    else
-        echo -e "${RED}錯誤：需要 GNU awk (gawk)，目前系統的 awk 不支援本腳本所用語法。${NC}" >&2
-        echo "安裝：apt install gawk   (Debian/Ubuntu)" >&2
-        exit 64
-    fi
-fi
-
 # ---- 參數解析 ----
-SHOW_ALL=0; JSON=0; CHECK=0; WHITELIST=""; ON_ALERT=""; UPDATE_RULES=0
+SHOW_ALL=0; JSON=0; CHECK=0; WHITELIST=""; ON_ALERT=""; UPDATE_RULES=0; TRUST_CFIP=0
 FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -a|--all)        SHOW_ALL=1 ;;
         --json)          JSON=1 ;;
+        --trust-cfip)    TRUST_CFIP=1 ;;
         --check)         CHECK=1 ;;
         --update-rules)  UPDATE_RULES=1 ;;
         --whitelist)     [ $# -ge 2 ] || usage; WHITELIST="$2"; shift ;;
         --on-alert)   [ $# -ge 2 ] || usage; ON_ALERT="$2"; shift ;;
-        -h|--help)    usage ;;
+        -h|--help)    usage 0 ;;
         --)           shift; while [ $# -gt 0 ]; do FILES+=("$1"); shift; done; break ;;
         -*)           echo -e "${RED}未知選項：$1${NC}" >&2; usage ;;
         *)            FILES+=("$1") ;;
     esac
     shift
 done
+
+# ---- 環境檢查：必須是 GNU awk ----
+AWK_BIN=gawk
+if ! command -v "$AWK_BIN" >/dev/null 2>&1; then
+    AWK_BIN=awk
+fi
+if [[ $("$AWK_BIN" --version 2>/dev/null) != "GNU Awk"* ]]; then
+    echo "錯誤：需要 GNU awk (gawk)。" >&2
+    exit 64
+fi
 
 # ---- 白名單正規化：檔案 → 逗號串 ----
 WL=""
@@ -100,62 +100,117 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RULES_DIR="$SCRIPT_DIR/rules"
 
 if [ "$UPDATE_RULES" = "1" ]; then
-    command -v curl >/dev/null 2>&1 || { echo -e "${RED}錯誤：--update-rules 需要 curl。${NC}" >&2; exit 64; }
-    mkdir -p "$RULES_DIR"
-    HUB="https://hub-data.crowdsec.net/web"
-    RULE_OK=0; RULE_FAIL=0
-    update_one() {
-        local name="$1" remote="$2"
-        if curl -fsSL --connect-timeout 15 -o "$RULES_DIR/$name.tmp" "$HUB/$remote" && [ -s "$RULES_DIR/$name.tmp" ]; then
-            mv "$RULES_DIR/$name.tmp" "$RULES_DIR/$name"
-            echo -e "${GREEN}✓ $name 已更新（$(grep -cvE '^[[:space:]]*(#|$)' "$RULES_DIR/$name") 條）${NC}"
-            RULE_OK=$((RULE_OK+1))
-        else
-            rm -f "$RULES_DIR/$name.tmp"
-            echo -e "${RED}✗ $name 更新失敗（$HUB/$remote）${NC}" >&2
-            RULE_FAIL=$((RULE_FAIL+1))
+    command -v curl >/dev/null 2>&1 || { echo "錯誤：--update-rules 需要 curl。" >&2; exit 64; }
+    mkdir -p "$RULES_DIR" || exit 64
+    STAGE=$(mktemp -d "$RULES_DIR/.update.XXXXXX") || exit 64
+    trap 'rm -f -- "$STAGE"/*; rmdir -- "$STAGE"' EXIT
+    names=(sqli_patterns.txt bad_ua.regex traversal_patterns.txt sensitive_files.txt)
+    remotes=(sqli_probe_patterns.txt bad_user_agents.regex.txt path_traversal.txt sensitive_data.txt)
+    counts=()
+    for i in "${!names[@]}"; do
+        name="${names[i]}"
+        remote="https://hub-data.crowdsec.net/web/${remotes[i]}"
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 45 \
+                --max-filesize 1048576 -o "$STAGE/$name" "$remote"; then
+            echo "錯誤：無法下載 $remote，停止更新。" >&2
+            exit 64
         fi
-    }
-    update_one sqli_patterns.txt sqli_probe_patterns.txt
-    update_one bad_ua.regex bad_user_agents.regex.txt
-    update_one traversal_patterns.txt path_traversal.txt
-    update_one sensitive_files.txt sensitive_data.txt
-    echo "規則來源：CrowdSec hub-data（MIT 授權）；rules/cve_paths.txt 為隨附精選檔，不自動更新"
-    [ "$RULE_FAIL" -eq 0 ] && exit 0
-    exit 64
+        if ! count=$(LC_ALL=C "$AWK_BIN" -v ua_list="$name" '
+            { sub(/\r$/, "") }
+            /^[[:space:]]*(#|$)/ { next }
+            /[^[:print:]\t]/ || tolower($0) ~ /^[[:space:]]*<(html|!doctype|\?xml|head|body)([^a-z]|$)/ { bad = 1 }
+            ua_list == "bad_ua.regex" {
+                rule = $0
+                gsub(/\\[b .]/, "x", rule)
+                if (rule !~ /^[[:alnum:] ._!:/-]+$/) bad = 1
+            }
+            { count++ }
+            END { if (bad || !count) exit 1; print count }
+        ' "$STAGE/$name"); then
+            echo "錯誤：$name 並非受支援的規則清單，停止更新。" >&2
+            exit 64
+        fi
+        counts+=("$count")
+    done
+
+    LOCK="$RULES_DIR/.update-lock"
+    if ! mkdir -- "$LOCK"; then
+        echo "錯誤：無法取得規則更新鎖 $LOCK。" >&2
+        exit 64
+    fi
+    trap 'rm -f -- "$STAGE"/*; rmdir -- "$STAGE" "$LOCK"' EXIT
+    for name in "${names[@]}"; do
+        if [[ -e "$RULES_DIR/$name" ]]; then
+            [[ -f "$RULES_DIR/$name" ]] && cp -- "$RULES_DIR/$name" "$STAGE/$name.previous" || exit 64
+        fi
+    done
+    published=()
+    for name in "${names[@]}"; do
+        if ! mv -f -- "$STAGE/$name" "$RULES_DIR/$name"; then
+            echo "錯誤：無法套用 $name，正在復原規則。" >&2
+            for previous in "${published[@]}"; do
+                if [[ -f "$STAGE/$previous.previous" ]]; then
+                    mv -f -- "$STAGE/$previous.previous" "$RULES_DIR/$previous" || {
+                        echo "錯誤：無法復原 $previous，備份位於 $STAGE。" >&2
+                        trap 'rmdir -- "$LOCK"' EXIT
+                    }
+                else
+                    rm -f -- "$RULES_DIR/$previous" || echo "錯誤：無法移除 $previous。" >&2
+                fi
+            done
+            exit 64
+        fi
+        published+=("$name")
+    done
+    for i in "${!names[@]}"; do
+        echo "${names[i]} 已驗證並套用（${counts[i]} 條）"
+    done
+    exit 0
 fi
 
 # ---- 日誌檔檢查 ----
 if [ ${#FILES[@]} -eq 0 ]; then
     FILES=("$DEFAULT_LOG")
 fi
-MISSING=0
 for f in "${FILES[@]}"; do
-    if [ ! -e "$f" ]; then
-        echo -e "${YELLOW}警告：找不到日誌檔 $f（略過）${NC}" >&2
-        MISSING=$((MISSING+1))
+    if [[ ! -f "$f" || ! -r "$f" ]]; then
+        printf '錯誤：無法讀取日誌檔 %s。\n' "$f" >&2
+        exit 64
     fi
 done
-if [ "$MISSING" -eq ${#FILES[@]} ]; then
-    echo -e "${RED}錯誤：所有指定的日誌檔都不存在，無法分析。${NC}" >&2
-    exit 64
-fi
+
+read_logs() {
+    local f
+    for f in "${FILES[@]}"; do
+        case "$f" in
+            *.gz) gzip -cd -- "$f" || return 1 ;;
+            *) cat -- "$f" || return 1 ;;
+        esac
+        # 避免缺少結尾換行的輪替檔與下一個檔案首筆合併。
+        printf '\n'
+    done
+}
 
 # ---- 分析結果中繼檔（exit level / alert 資訊） ----
 META=$(mktemp /tmp/siem.XXXXXX) || exit 64
 trap 'rm -f "$META"' EXIT
 
-LC_ALL=C zcat -f "${FILES[@]}" 2>/dev/null | "$AWK_BIN" \
+read_logs | "$AWK_BIN" \
     -v show_all="$SHOW_ALL" -v json_mode="$JSON" -v check_mode="$CHECK" \
-    -v whitelist="$WL" -v meta_file="$META" -v file_list="${FILES[*]}" \
-    -v rules_dir="$RULES_DIR" -v script_version="$VERSION" '
+    -v whitelist="$WL" -v meta_file="$META" -v trust_cfip="$TRUST_CFIP" \
+    -v rules_dir="$RULES_DIR" -v script_version="$VERSION" -- '
 BEGIN {
+    for (fi = 1; fi < ARGC; fi++) {
+        FL[++nf] = ARGV[fi]
+        delete ARGV[fi]
+    }
+    split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", month_names)
+    for (mi = 1; mi <= 12; mi++) months[month_names[mi]] = mi
     # ======================= 設定區（可依現場調整） =======================
     SCORE_CAP   = 100    # 單一 IP 評分上限
     SEV_HIGH    = 70     # 高風險門檻
     SEV_MED     = 40     # 中風險門檻
     RISK_MIN    = 15     # 列入風險清單的最低分
-    XFF_ROTATE_MIN = 3   # 同一 IP 出現 N 個不同 xff 值 → XFF 輪替規避
     POST_FLOOD_N   = 20  # 同一 IP 對同一 URL 的 POST 次數門檻
     BURST_RPM      = 120 # 尖峰每分鐘請求數 → BURST 標記
     AGGR_HITS   = 3      # Aggressive：最小請求數
@@ -188,62 +243,70 @@ BEGIN {
     rules_loaded = n_sqli_f + n_ua_f + n_trav_f + n_sens_f + n_cve_f
 
     setrule("SQLi",      "T1190",     "SQL 注入探測")
-    setrule("XSS",       "T1059.007", "XSS 注入探測")
+    setrule("XSS",       "T1190",     "XSS 注入探測")
     setrule("CmdInj",    "T1059.004", "指令注入")
     setrule("Log4Shell", "T1190",     "Log4Shell 探測")
     setrule("Traversal", "T1083",     "目錄走訪 / 敏感檔案讀取")
     setrule("Webshell",  "T1505.003", "Webshell / RCE 探測")
     setrule("SSRF",      "T1552.005", "雲端中繼資料 SSRF")
     setrule("Recon",     "T1595",     "主動漏洞掃描")
-    setrule("Bot",       "T1588",     "自動化攻擊工具特徵")
-    setrule("NullUA",    "T1588",     "空白 User-Agent")
-    setrule("XFF",       "T1036",     "XFF 標頭偽造")
-    setrule("XFFRotate", "T1036",     "XFF 輪替規避（繞過封鎖）")
+    setrule("Bot",       "",          "自動化工具特徵")
+    setrule("NullUA",    "",          "空白 User-Agent")
     setrule("MultiHost", "T1595.002", "跨網域掃描")
-    setrule("Aggressive","T1110",     "錯誤碼密集噴發")
-    setrule("PostFlood", "T1110",     "POST 同端點灌爆")
-    setrule("Success",   "",          "疑似攻擊得手（特徵 URL 回應 2xx）")
+    setrule("Aggressive","",          "高比例用戶端錯誤")
+    setrule("PostFlood", "",          "同端點大量 POST")
+    setrule("Success",   "",          "偵測特徵且回應 2xx（待查）")
     setrule("Probe404",  "T1595",     "高頻 404 路徑探測（http-probing 移植）")
     setrule("Crawl",     "T1595",     "高速網頁爬取（crawl 移植）")
     setrule("CVE",       "T1190",     "已知 CVE 攻擊路徑探測")
 }
+/^[[:space:]]*$/ { next }
 {
     line = $0
 
     # ---- 必要欄位：請求行 "METHOD url HTTP/x" status bytes ----
-    if (!match(line, /"([A-Z]+) ([^ "]+) HTTP\/[0-9.]+" ([0-9]{3}) ([0-9]+)/, rq)) {
+    if (!match(line, /^([^[:space:]]+) [^[:space:]]+ [^[:space:]]+ (\[([^]]+)\] )?"([A-Z]+) ([^ "]+) HTTP\/[0-9.]+" ([0-9]{3}) ([0-9]+)( |$)/, rq)) {
         parse_fail++
         if (check_mode && shown < 5) {
             shown++
-            printf "  ✗ [%d] 無法解析請求行：%s\n", shown, substr(line, 1, 120)
+            printf "  ✗ [%d] 無法解析請求欄位\n", shown
         }
         next
     }
-    method = rq[1]; url = rq[2]; status = rq[3]; bytes = rq[4] + 0
-    remote_ip = $1
+    remote_ip = clean(rq[1]); ts = clean(rq[3])
+    method = rq[4]; url = rq[5]; status = rq[6]; bytes = rq[7] + 0
+    fields = substr(line, RLENGTH + 1)
+    report_path = url
+    sub(/[?#].*$/, "", report_path)
+    sub(/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*/, "", report_path)
+    if (report_path == "") report_path = "/"
+    report_path = clean(report_path)
 
     # ---- 選擇性欄位（缺漏自動降級） ----
-    host = "-";   if (match(line, /host="([^"]*)"/, fm))  host = fm[1]
-    ua = "";      if (match(line, /ua="([^"]*)"/, fm))    ua = fm[1]
-    xff = "";     if (match(line, /xff="([^"]*)"/, fm))   xff = fm[1]
-    cfip = "";    if (match(line, /cfip="([^"]*)"/, fm))  cfip = fm[1]
-    upstream = ""; if (match(line, /upstream_addr="([^"]*)"/, fm)) upstream = fm[1]
-    ts = "";      if (match(line, /\[([^]]+)\]/, fm))     ts = fm[1]
-    minute = ""
-    if (match(ts, /^([0-9]{2}\/[A-Za-z]{3}\/[0-9]{4}:[0-9]{2}:[0-9]{2})/, fm2)) minute = fm2[1]
+    host = "-"; ua = xff = cfip = upstream = ""
+    while (match(fields, /(^|[[:space:]])([a-z_]+)="([^"]*)"/, fm)) {
+        fields = substr(fields, RSTART + RLENGTH)
+        if (fm[2] == "host") host = clean(fm[3])
+        else if (fm[2] == "ua") ua = clean(fm[3])
+        else if (fm[2] == "xff") xff = clean(fm[3])
+        else if (fm[2] == "cfip") cfip = fm[3]
+        else if (fm[2] == "upstream_addr") upstream = clean(fm[3])
+    }
+    trusted_ip = trust_cfip && valid_cfip(cfip)
+    ip = trusted_ip ? cfip : remote_ip
+    timestamp = parse_time(ts)
 
     # ---- --check：只做解析驗證 ----
     if (check_mode) {
         check_seen++
         if (shown < 5) {
             shown++
-            printf "  ✓ [%d] time=%s │ %s %s → %s (%dB) │ host=%s │ cfip=%s │ xff=%s │ upstream=%s\n", \
-                shown, (ts == "" ? "(無)" : ts), method, substr(url, 1, 60), status, bytes, host, \
-                (cfip == "" ? "(缺，改用remote)" : cfip), (xff == "" ? "(無)" : xff), upstream
+            printf "  ✓ [%d] time=%s │ %s %s → %s (%dB) │ host=%s │ source_ip=%s │ upstream=%s\n", \
+                shown, (ts == "" ? "(無)" : ts), method, substr(report_path, 1, 60), status, bytes, host, ip, upstream
             printf "        ua=%s\n", (ua == "" ? "(空)" : substr(ua, 1, 90))
         }
-        if (cfip == "") no_cfip++
-        if (ts == "")   no_time++
+        if (trust_cfip && !trusted_ip) no_cfip++
+        if (timestamp == "") no_time++
         next
     }
 
@@ -251,14 +314,11 @@ BEGIN {
     total_processed++
     grand_bytes += bytes
 
-    ip = (cfip != "" && cfip != "-") ? cfip : remote_ip
-    if (ip == "") ip = "unknown"
-
-    if (ts != "") {
-        if (first_ts == "") first_ts = ts
-        last_ts = ts
-        if (!(ip in fs)) fs[ip] = ts
-        ls[ip] = ts
+    if (timestamp != "") {
+        if (first_ts == "" || timestamp < first_epoch) { first_ts = ts; first_epoch = timestamp }
+        if (last_ts == "" || timestamp > last_epoch) { last_ts = ts; last_epoch = timestamp }
+        if (!(ip in fs) || timestamp < fs_epoch[ip]) { fs[ip] = ts; fs_epoch[ip] = timestamp }
+        if (!(ip in ls) || timestamp > ls_epoch[ip]) { ls[ip] = ts; ls_epoch[ip] = timestamp }
     }
 
     hits[ip]++
@@ -277,20 +337,20 @@ BEGIN {
         }
     }
 
-    # 時間軸：以「分鐘字串」分桶，免 mktime、無時區問題
-    if (minute != "") {
+    # 以 UTC 分鐘分桶，輪替檔可依任意順序讀取。
+    if (timestamp != "") {
+        minute = int(timestamp / 60)
         mk = ip SUBSEP minute
         rpm[mk]++
         if (rpm[mk] == 1) active_minutes[ip]++
         if (rpm[mk] > peak_rpm[ip]) peak_rpm[ip] = rpm[mk]
     }
 
-    # XFF：正規化（v4 的 " - " 比對是假陽性來源）
+    # 代理鏈只做統計，避免正常代理與未驗證標頭增加風險分數。
     gx = xff; gsub(/[ \t]/, "", gx)
     if (gx != "" && gx != "-") {
         xk = ip SUBSEP gx
         if (!(xk in xff_seen)) { xff_seen[xk] = 1; xff_distinct[ip]++ }
-        if (gx != ip) has_flag[ip, "XFF"] = 1
     }
 
     if (method ~ /^(PUT|CONNECT|TRACE)$/) has_flag[ip, "Recon"] = 1
@@ -312,7 +372,7 @@ BEGIN {
     }
 
     # ---- 計數規則：Probe404 / Crawl（分鐘分桶近似 CrowdSec 漏桶） ----
-    if (minute != "" && !is_static && !(ip in WL_SET)) {
+    if (timestamp != "" && !is_static && !(ip in WL_SET)) {
         if (status ~ /^(404|403|400)$/) {
             pk = ip SUBSEP minute SUBSEP url
             if (!(pk in probe_seen)) {
@@ -335,7 +395,7 @@ BEGIN {
     if (!bot_hit && n_ua_f > 0 && ul != "") {
         if (!(ul in UA_VERDICT)) {
             uv2 = 0
-            for (ri = 1; ri <= n_ua_f; ri++) if (index(ul, UA_P[ri])) { uv2 = 1; break }
+            for (ri = 1; ri <= n_ua_f; ri++) if (ul ~ UA_P[ri]) { uv2 = 1; break }
             UA_VERDICT[ul] = uv2
         }
         bot_hit = UA_VERDICT[ul]
@@ -343,10 +403,10 @@ BEGIN {
     if (bot_hit) has_flag[ip, "Bot"] = 1
     else if (ua == "" || ua == "-") has_flag[ip, "NullUA"] = 1
 
-    # ---- 證據樣本（每 IP 最多 5 筆；2xx「疑似得手」優先插入首位） ----
+    # ---- 證據樣本（每 IP 最多 5 筆；優先列出特徵命中且回應 2xx 的請求） ----
     if (mal) {
         if (status ~ /^2/) has_flag[ip, "Success"] = 1
-        evline = method " " substr(url, 1, 100) " → " status
+        evline = method " " substr(report_path, 1, 100) " → " status
         if (status ~ /^2/) {
             lim = (ev_n[ip] < 5 ? ev_n[ip] + 1 : 5)
             for (evj = lim; evj > 1; evj--) ev[ip, evj] = ev[ip, evj - 1]
@@ -362,21 +422,27 @@ BEGIN {
 
     # 被攻擊端點統計（Panel 4）：僅計「命中惡意特徵」或「遭 403/444 封鎖」的請求
     if (mal || status == "403" || status == "444") {
-        endpoint_count[url]++
-        if (++endpoint_status[url, status] > endpoint_best[url]) {
-            endpoint_best[url] = endpoint_status[url, status]
-            endpoint_top[url] = status
+        endpoint_count[report_path]++
+        if (++endpoint_status[report_path, status] > endpoint_best[report_path]) {
+            endpoint_best[report_path] = endpoint_status[report_path, status]
+            endpoint_top[report_path] = status
         }
     }
 }
 END {
     if (check_mode) {
         printf "\n格式驗證結果：成功解析 %d 筆，失敗 %d 筆", check_seen, parse_fail
-        if (no_cfip > 0) printf "（%d 筆缺少 cfip，將以 remote_addr 取代）", no_cfip
-        if (no_time > 0) printf "（%d 筆缺少時間欄位，時間軸功能將降級）", no_time
-        printf "\n"
-        exit 0
+        if (no_cfip > 0) printf "（%d 筆 cfip 缺少或格式無效，使用 remote_addr）", no_cfip
+        if (no_time > 0) printf "（%d 筆無法取得時間，時間統計將降級）", no_time
+        printf "\n規則載入：SQLi %d、BadUA %d、走訪 %d、敏感檔 %d、CVE %d\n", \
+            n_sqli_f, n_ua_f, n_trav_f, n_sens_f, n_cve_f
+        exit (!check_seen || parse_fail ? 64 : 0)
     }
+    if (!total_processed) {
+        printf "錯誤：無可分析的日誌（解析失敗 %d 筆）。\n", parse_fail > "/dev/stderr"
+        exit 64
+    }
+    if (parse_fail) printf "警告：有 %d 筆日誌無法解析。\n", parse_fail > "/dev/stderr"
 
     # ---- 全域狀態碼清單（排序用） ----
     ns = 0
@@ -387,8 +453,6 @@ END {
     for (ip in hits) {
         if (ip in WL_SET) { wl_excluded++; continue }
         score = 0
-        if (has_flag[ip, "XFF"])        score += 25
-        if (xff_distinct[ip] >= XFF_ROTATE_MIN) { score += 25; has_flag[ip, "XFFRotate"] = 1 }
         if (has_flag[ip, "SQLi"])       score += 35
         if (has_flag[ip, "Traversal"])  score += 40
         if (has_flag[ip, "Recon"])      score += 20
@@ -446,7 +510,6 @@ END {
         printf "  \"engine\": \"NGINX Compact SIEM Engine v%s\",\n", script_version
         printf "  \"generated_at\": \"%s\",\n", strftime("%Y-%m-%dT%H:%M:%S%z")
         printf "  \"log_files\": ["
-        nf = split(file_list, FL, " ")
         for (fi = 1; fi <= nf; fi++) printf "%s\"%s\"", (fi > 1 ? ", " : ""), jstr(FL[fi])
         printf "],\n"
         printf "  \"time_range\": {\"from\": \"%s\", \"to\": \"%s\"},\n", jstr(first_ts), jstr(last_ts)
@@ -546,7 +609,7 @@ END {
         print b "💀 [PANEL 3] 全量風險實體監控清單（風險降序 Top 10）" nc
     }
     print "--------------------------------------------------------------------"
-    printf "  %-4s │ %-16s │ %-4s │ %-8s │ %-6s │ %s\n", "#", "真實IP (cfip)", "評分", "總請求數", "尖峰rpm", "命中的主要手法"
+    printf "  %-4s │ %-16s │ %-4s │ %-8s │ %-6s │ %s\n", "#", "來源 IP", "評分", "總請求數", "尖峰rpm", "命中的主要手法"
     print "--------------------------------------------------------------------"
     printed = 0; rank = 1
     for (i = 1; i <= n2; i++) {
@@ -585,14 +648,14 @@ END {
         if (sc < SEV_HIGH) break
         n5++
         print ""
-        print "   " r "── #" n5 "  " ip "（" sc " 分，" hits[ip] " 次請求）" (has_flag[ip, "Success"] ? "  🔥 疑似得手" : "") nc
+        print "   " r "── #" n5 "  " ip "（" sc " 分，" hits[ip] " 次請求）" (has_flag[ip, "Success"] ? "  特徵請求回應 2xx，待查" : "") nc
         print "      UA        : " (ua_store[ip] != "" ? ua_store[ip] : "(空)")
         print "      時間      : " (fs[ip] != "" ? fs[ip] "  →  " ls[ip] : "(無時間欄位)")
         print "      活躍度    : 尖峰 " (peak_rpm[ip] + 0) " rpm" (peak_rpm[ip] >= BURST_RPM ? " ⚡BURST" : "") "　總流量 " hb(total_bytes[ip])
         if (host_list[ip] != "") print "      攻擊 Host : " host_list[ip]
         sstr = ip_status_str(ip)
         if (sstr != "") print "      狀態分布  : " sstr
-        if (xff_distinct[ip] >= XFF_ROTATE_MIN) print "      XFF 輪替  : " xff_distinct[ip] " 個不同偽造 IP"
+        if (xff_distinct[ip] > 0) print "      XFF 計數  : " xff_distinct[ip] " 個不同標頭值"
         if (edge_blocked[ip] > 0) print "      邊緣封鎖  : " edge_blocked[ip] " 次（403/444 未進 upstream）"
         if (ev_n[ip] > 0) {
             print "      證據樣本  :"
@@ -613,30 +676,36 @@ function setrule(code, mitre, desc) {
     MITRE[code] = mitre; DESC[code] = desc
     n_rules++; RULE_ORDER[n_rules] = code
 }
+function parse_time(ts,   parts, local_time, zone, spec) {
+    if (ts in time_cache) return time_cache[ts]
+    if (!match(ts, /^([0-9]{2})\/([A-Za-z]{3})\/([0-9]{4}):([0-9]{2}):([0-9]{2}):([0-9]{2}) ([+-])([0-9]{2})([0-9]{2})$/, parts) ||
+        !(parts[2] in months) || parts[8] > 23 || parts[9] > 59) return ""
+    spec = parts[3] " " months[parts[2]] " " parts[1] " " parts[4] " " parts[5] " " parts[6]
+    local_time = mktime(spec, 1)
+    zone = (parts[8] * 60 + parts[9]) * 60
+    return time_cache[ts] = local_time + (parts[7] == "+" ? -zone : zone)
+}
 # 載入一般模式檔：一行一條，跳過 # 註解與空行；up=1 時轉大寫（SQLi 用）
 function load_list(path, arr, up,   n, l) {
     n = 0
     while ((getline l < path) > 0) {
         sub(/\r$/, "", l)
-        if (l == "" || l ~ /^#/) continue
+        if (l ~ /^[[:space:]]*(#|$)/) continue
         arr[++n] = (up ? toupper(l) : tolower(l))
     }
     close(path)
     return n
 }
-# 載入 bad_ua 清單：清掉 Go regex 的 \b、跳脫空白與 (?i) 旗標後，以小寫字面子字串比對
+# 將 CrowdSec 清單的字界轉成 GNU awk 的字界，保留正規表示式語意。
 function load_ua(path, arr,   n, l, p) {
     n = 0
     while ((getline l < path) > 0) {
         sub(/\r$/, "", l)
-        if (l == "" || l ~ /^#/) continue
-        p = l
-        gsub(/\\b/, "", p)
+        if (l ~ /^[[:space:]]*(#|$)/) continue
+        p = tolower(l)
+        gsub(/\\b/, "\\\\y", p)
         gsub(/\\ /, " ", p)
-        gsub(/\(\?[a-z]+\)/, "", p)
-        sub(/^\^/, "", p); sub(/\$$/, "", p)
-        p = tolower(p)
-        if (p != "") arr[++n] = p
+        arr[++n] = p
     }
     close(path)
     return n
@@ -660,8 +729,14 @@ function url_decode(s,   out, i, c, h) {
 }
 # URL 威脅特徵比對：t 為小寫的 URL 字串（原始或解碼後）；命中寫入 has_flag[ip] 並將 mal 設 1
 function match_url(t,   ri, uu, sp, sp_path, qi) {
-    if (t ~ /(union.*select|select.*from|and.*1=1|%27|%22|information_schema|order.*by)/) { has_flag[ip, "SQLi"] = 1; mal = 1 }
-    if (t ~ /(\.\.\/|\/etc\/passwd|\/windows\/win\.ini|\.env|\.git\/config|\.bak|\.sql|\.zip|\.tar\.gz|\.tgz|\.htaccess|\.htpasswd|web\.config|composer\.json)/) { has_flag[ip, "Traversal"] = 1; mal = 1 }
+    if (t ~ /(union.*select|select.*from|and.*1=1|information_schema)/) { has_flag[ip, "SQLi"] = 1; mal = 1 }
+    sp_path = t
+    qi = index(sp_path, "?"); if (qi > 0) sp_path = substr(sp_path, 1, qi - 1)
+    while (length(sp_path) > 1 && substr(sp_path, length(sp_path)) == "/") sp_path = substr(sp_path, 1, length(sp_path) - 1)
+    if (t ~ /(\.\.\/|\/etc\/passwd|\/windows\/win\.ini)/ ||
+        sp_path ~ /(^|\/)(\.env(\.[^/]*)?|\.git\/config|\.htaccess|\.htpasswd|web\.config|composer\.json)$|\.(bak|sql)$/) {
+        has_flag[ip, "Traversal"] = 1; mal = 1
+    }
     if (t ~ /(\/actuator\/|\/wp-admin|\/wp-login|\/phpmyadmin|\/setup\.php|\/config|\/stssys\.htm|\/cgi-bin\/|\/HNAP1|boaform|eval-stdin\.php|\/solr|\/xmlrpc\.php)/) { has_flag[ip, "Recon"] = 1; mal = 1 }
     if (t ~ /(%3cscript|<script|onerror=|javascript:|%3csvg|alert\()/) { has_flag[ip, "XSS"] = 1; mal = 1 }
     if (t ~ /(;wget|;curl|;cat|%3bwget|%3bcurl|%3bcat|\|whoami|\$\(|%24%28|%60|%0a)/) { has_flag[ip, "CmdInj"] = 1; mal = 1 }
@@ -679,9 +754,6 @@ function match_url(t,   ri, uu, sp, sp_path, qi) {
     }
     if (n_sens_f > 0) {
         # 敏感檔是「路徑結尾」比對：先去掉 query string 與結尾斜線（同 CrowdSec http_path 語意）
-        sp_path = t
-        qi = index(sp_path, "?"); if (qi > 0) sp_path = substr(sp_path, 1, qi - 1)
-        while (length(sp_path) > 1 && substr(sp_path, length(sp_path)) == "/") sp_path = substr(sp_path, 1, length(sp_path) - 1)
         for (ri = 1; ri <= n_sens_f; ri++) {
             sp = SENS_P[ri]
             if (length(sp_path) >= length(sp) && substr(sp_path, length(sp_path) - length(sp) + 1) == sp) { has_flag[ip, "Traversal"] = 1; mal = 1; break }
@@ -698,11 +770,39 @@ function hb(v) {
     return v "B"
 }
 function jstr(s) {
-    if (s == "") return ""
-    gsub(/\\/, "\\\\", s)
-    gsub(/"/, "\\\"", s)
-    gsub(/[\x01-\x17\x7f]/, " ", s)
+    s = clean(s)
+    gsub(/\\/, "&&", s)
+    gsub(/"/, "\\\\\"", s)
     return s
+}
+function clean(s) {
+    gsub(/[\x00-\x1f\x7f]/, " ", s)
+    return s
+}
+function valid_ipv4(s,   octets, i) {
+    if (s !~ /^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$/) return 0
+    split(s, octets, ".")
+    for (i = 1; i <= 4; i++) if (octets[i] > 255) return 0
+    return 1
+}
+function valid_cfip(s,   groups, count, tail, i, compressed) {
+    if (!index(s, ":")) return valid_ipv4(s)
+    if (s ~ /\./) {
+        if (!match(s, /[^:]+$/, tail) || !valid_ipv4(tail[0])) return 0
+        s = substr(s, 1, RSTART - 1) "0:0"
+    }
+    if (s ~ /[^0-9a-fA-F:]|:::/) return 0
+    compressed = index(s, "::")
+    if (compressed) {
+        if (index(substr(s, compressed + 2), "::")) return 0
+        sub(/::/, ":", s)
+        sub(/^:/, "", s)
+        sub(/:$/, "", s)
+    }
+    if (s == "") return compressed != 0
+    count = split(s, groups, ":")
+    for (i = 1; i <= count; i++) if (groups[i] !~ /^[0-9a-fA-F]{1,4}$/) return 0
+    return compressed ? count < 8 : count == 8
 }
 function ip_status_str(ip,   si, s, out) {
     out = ""
@@ -712,10 +812,16 @@ function ip_status_str(ip,   si, s, out) {
     }
     return out
 }
-'
+' "${FILES[@]}"
 
-AWK_RC=${PIPESTATUS[1]}
-[ -n "$AWK_RC" ] || AWK_RC=0
+PIPE_RC=("${PIPESTATUS[@]}")
+if (( PIPE_RC[1] > 2 )); then
+    exit 64
+fi
+if (( PIPE_RC[0] != 0 )); then
+    echo "錯誤：讀取日誌失敗，分析結果可能不完整。" >&2
+    exit 64
+fi
 
 # ---- 讀取中繼資訊 ----
 LEVEL=0; TOP_IP="-"; TOP_SCORE=0; HIGH_COUNT=0
@@ -730,10 +836,20 @@ if [ -s "$META" ]; then
     done < "$META"
 fi
 
+if [[ "$CHECK" == 1 ]]; then
+    (( PIPE_RC[1] == 0 )) && exit 0
+    exit 64
+fi
+if [[ ! -s "$META" || "$LEVEL" != "${PIPE_RC[1]}" ]]; then
+    echo "錯誤：分析未完整結束。" >&2
+    exit 64
+fi
+
 # ---- 高風險警示指令 ----
 if [ -n "$ON_ALERT" ] && [ "$LEVEL" = "2" ]; then
-    if ! SIEM_ALERT_LEVEL=high SIEM_TOP_IP="$TOP_IP" SIEM_TOP_SCORE="$TOP_SCORE" SIEM_HIGH_COUNT="$HIGH_COUNT" bash -c "$ON_ALERT"; then
-        echo -e "${RED}⚠️  --on-alert 指令執行失敗（不影響分析結果與 exit code）${NC}" >&2
+    if ! SIEM_ALERT_LEVEL=high SIEM_TOP_IP="$TOP_IP" SIEM_TOP_SCORE="$TOP_SCORE" SIEM_HIGH_COUNT="$HIGH_COUNT" bash -c "$ON_ALERT" >&2; then
+        echo -e "${RED}錯誤：偵測到高風險，但 --on-alert 指令執行失敗。${NC}" >&2
+        exit 65
     fi
 fi
 
